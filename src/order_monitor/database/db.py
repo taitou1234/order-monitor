@@ -14,12 +14,18 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from order_monitor.models.order import Order, OrderStatus
+
+
+def _now_str() -> str:
+    """获取当前时间字符串"""
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 class Database:
@@ -35,7 +41,7 @@ class Database:
         self._db_path = str(db_path)
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn: sqlite3.Connection | None = None
-        self._conn_lock = __import__("threading").Lock()
+        self._conn_lock = threading.Lock()
         self._init_db()
 
     def _init_db(self) -> None:
@@ -50,11 +56,11 @@ class Database:
                     amount          REAL,
                     status          TEXT    DEFAULT 'new',
                     raw_text        TEXT,
-                    first_seen_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    last_seen_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    first_seen_at   TEXT DEFAULT (datetime('now','localtime')),
+                    last_seen_at    TEXT DEFAULT (datetime('now','localtime')),
                     scan_count      INTEGER DEFAULT 1,
-                    created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    created_at      TEXT DEFAULT (datetime('now','localtime')),
+                    updated_at      TEXT DEFAULT (datetime('now','localtime'))
                 )
             """)
             conn.execute("""
@@ -75,10 +81,9 @@ class Database:
         if self._conn is None:
             self._conn = sqlite3.connect(self._db_path)
             self._conn.row_factory = sqlite3.Row
-            # 性能优化
             self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute("PRAGMA synchronous = NORMAL")
-            self._conn.execute("PRAGMA cache_size = -64000")  # 64MB
+            self._conn.execute("PRAGMA cache_size = -64000")
             self._conn.execute("PRAGMA temp_store = MEMORY")
         return self._conn
 
@@ -92,7 +97,6 @@ class Database:
                 conn.commit()
             except sqlite3.OperationalError as e:
                 if "database is locked" in str(e) or "disk I/O" in str(e):
-                    # 重连一次
                     self._reconnect()
                     conn = self._get_conn()
                     yield conn
@@ -105,52 +109,38 @@ class Database:
                 raise
 
     def save_order(self, order: Order) -> bool:
-        """保存订单（自动去重）
-
-        Args:
-            order: 订单对象
-
-        Returns:
-            True 如果是新订单，False 如果已存在（更新扫描信息）
-        """
+        """保存订单（自动去重）"""
+        now = _now_str()
         with self._connect() as conn:
             existing = conn.execute(
                 "SELECT id FROM orders WHERE hash = ?", (order.hash,)
             ).fetchone()
 
             if existing:
-                conn.execute("""
-                    UPDATE orders
-                    SET last_seen_at = ?, scan_count = scan_count + 1, updated_at = ?
-                    WHERE hash = ?
-                """, (datetime.now(), datetime.now(), order.hash))
+                conn.execute(
+                    "UPDATE orders SET last_seen_at=?, scan_count=scan_count+1, updated_at=? WHERE hash=?",
+                    (now, now, order.hash),
+                )
                 return False
             else:
-                conn.execute("""
-                    INSERT INTO orders
+                conn.execute(
+                    """INSERT INTO orders
                     (hash, title, content, amount, status, raw_text,
                      first_seen_at, last_seen_at, scan_count)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    order.hash, order.title, order.content,
-                    order.amount, order.status.value, order.raw_text,
-                    order.first_seen_at, order.last_seen_at, order.scan_count,
-                ))
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        order.hash, order.title, order.content,
+                        order.amount, order.status.value, order.raw_text,
+                        now, now, order.scan_count,
+                    ),
+                )
                 return True
 
     def update_order(self, hash: str, **kwargs: Any) -> bool:
-        """更新订单字段
-
-        Args:
-            hash: 订单 Hash
-            **kwargs: 要更新的字段
-
-        Returns:
-            是否更新成功
-        """
+        """更新订单字段"""
         if not kwargs:
             return False
-        kwargs["updated_at"] = datetime.now()
+        kwargs["updated_at"] = _now_str()
         set_clause = ", ".join(f"{k} = ?" for k in kwargs)
         values = list(kwargs.values()) + [hash]
         with self._connect() as conn:
@@ -163,8 +153,8 @@ class Database:
         self,
         keyword: str | None = None,
         status: OrderStatus | None = None,
-        date_from: datetime | None = None,
-        date_to: datetime | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
         min_amount: float | None = None,
         max_amount: float | None = None,
         sort_by: str = "created_at",
@@ -172,11 +162,7 @@ class Database:
         limit: int = 100,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        """查询订单
-
-        Returns:
-            订单字典列表
-        """
+        """查询订单"""
         conditions: list[str] = []
         params: list[Any] = []
 
@@ -201,7 +187,6 @@ class Database:
 
         where = " AND ".join(conditions) if conditions else "1=1"
 
-        # 防止 SQL 注入：只允许白名单排序字段
         allowed_sort = {"created_at", "updated_at", "amount", "scan_count", "title"}
         if sort_by not in allowed_sort:
             sort_by = "created_at"
@@ -228,14 +213,7 @@ class Database:
             return dict(row) if row else None
 
     def delete(self, order_id: int) -> bool:
-        """删除订单
-
-        Args:
-            order_id: 订单 ID
-
-        Returns:
-            是否删除成功
-        """
+        """删除订单"""
         with self._connect() as conn:
             cursor = conn.execute("DELETE FROM orders WHERE id = ?", (order_id,))
             return cursor.rowcount > 0
@@ -245,26 +223,16 @@ class Database:
         with self._connect() as conn:
             total = conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
             today = conn.execute(
-                "SELECT COUNT(*) FROM orders WHERE DATE(created_at) = DATE('now')"
+                "SELECT COUNT(*) FROM orders WHERE DATE(created_at) = DATE('now','localtime')"
             ).fetchone()[0]
             new_count = conn.execute(
                 "SELECT COUNT(*) FROM orders WHERE status = 'new'"
             ).fetchone()[0]
-            return {
-                "total": total,
-                "today": today,
-                "new": new_count,
-            }
+            return {"total": total, "today": today, "new": new_count}
 
     def save_orders_batch(self, orders: list[Order]) -> tuple[int, int]:
-        """批量保存订单
-
-        Args:
-            orders: 订单列表
-
-        Returns:
-            (新增数, 跳过数)
-        """
+        """批量保存订单"""
+        now = _now_str()
         new_count = 0
         skip_count = 0
         with self._connect() as conn:
@@ -273,23 +241,23 @@ class Database:
                     "SELECT id FROM orders WHERE hash = ?", (order.hash,)
                 ).fetchone()
                 if existing:
-                    conn.execute("""
-                        UPDATE orders
-                        SET last_seen_at = ?, scan_count = scan_count + 1, updated_at = ?
-                        WHERE hash = ?
-                    """, (datetime.now(), datetime.now(), order.hash))
+                    conn.execute(
+                        "UPDATE orders SET last_seen_at=?, scan_count=scan_count+1, updated_at=? WHERE hash=?",
+                        (now, now, order.hash),
+                    )
                     skip_count += 1
                 else:
-                    conn.execute("""
-                        INSERT INTO orders
+                    conn.execute(
+                        """INSERT INTO orders
                         (hash, title, content, amount, status, raw_text,
                          first_seen_at, last_seen_at, scan_count)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, (
-                        order.hash, order.title, order.content,
-                        order.amount, order.status.value, order.raw_text,
-                        order.first_seen_at, order.last_seen_at, order.scan_count,
-                    ))
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            order.hash, order.title, order.content,
+                            order.amount, order.status.value, order.raw_text,
+                            now, now, order.scan_count,
+                        ),
+                    )
                     new_count += 1
         return new_count, skip_count
 

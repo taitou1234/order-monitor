@@ -212,10 +212,10 @@ class Parser:
 
     def _split_blocks(self, text: str) -> list[str]:
         """将文本拆分为多个订单块"""
-        # 按空行或分隔线拆分
-        blocks = re.split(r"\n\s*\n|---+|===+", text)
-        # 过滤空块
-        return [b.strip() for b in blocks if b.strip()]
+        # 按空行、分隔线、或明显分割符拆分
+        blocks = re.split(r"\n\s*\n|[-=]{3,}|\n{2,}", text)
+        # 过滤空块和太短的块（<5字符通常不是有效订单）
+        return [b.strip() for b in blocks if len(b.strip()) >= 5]
 
     def _parse_amount(self, amount_str: str) -> float | None:
         """解析金额"""

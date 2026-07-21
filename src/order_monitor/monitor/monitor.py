@@ -5,7 +5,7 @@
     - 进入小程序
     - 进入订单大厅
     - 刷新页面
-    - 滚动列表
+    - 智能滚动（到底自动停止）
     - 返回顶部
 
 不负责:
@@ -14,7 +14,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -24,10 +26,18 @@ from order_monitor.utils.exceptions import WeChatNotFoundError, WindowAccessErro
 from order_monitor.utils.logger import get_module_logger
 
 if TYPE_CHECKING:
+    from order_monitor.capture.capture import Capture
     from order_monitor.config.config import MonitorConfig
     from order_monitor.core.event_bus import EventBus
+    from order_monitor.ocr.ocr_engine import OCRManager
 
 logger = get_module_logger("monitor")
+
+# 到底提示关键词
+BOTTOM_KEYWORDS = [
+    "没有更多", "已经到底", "到底了", "没有更多了",
+    "暂无更多", "加载完毕", "没有数据", "无更多",
+]
 
 
 @dataclass
@@ -43,17 +53,19 @@ class Monitor:
     """微信窗口控制
 
     通过 macOS Accessibility API 控制微信 PC 版。
+    支持智能滚动：截图对比 + OCR 检测到底提示。
 
     Usage:
         monitor = Monitor(event_bus, config)
         window = monitor.find_wechat_window()
-        monitor.scroll_list(times=5)
+        monitor.scroll_list(capture, ocr)
     """
 
     def __init__(self, event_bus: EventBus, config: MonitorConfig) -> None:
         self._event_bus = event_bus
         self._config = config
         self._target_app = config.target_app
+        self._max_scroll = config.scroll_times
 
     def find_wechat_window(self) -> WindowInfo:
         """定位微信窗口
@@ -108,7 +120,6 @@ class Monitor:
         """进入小程序（需根据实际 UI 定制）"""
         logger.info("Navigating to mini app...")
         # TODO: 实现具体的小程序导航逻辑
-        # 通常通过搜索小程序名称或点击最近使用
         self._event_bus.publish(Event(
             type=EventType.MONITOR_NAVIGATED,
             data={"target": "mini_app"},
@@ -130,7 +141,6 @@ class Monitor:
     def refresh_page(self) -> bool:
         """刷新页面"""
         logger.info("Refreshing page...")
-        # 模拟下拉刷新或 Cmd+R
         script = '''
         tell application "System Events"
             keystroke "r" using {command down}
@@ -143,6 +153,7 @@ class Monitor:
             )
             success = result.returncode == 0
             if success:
+                time.sleep(1)  # 等待刷新完成
                 self._event_bus.publish(Event(
                     type=EventType.MONITOR_REFRESHED,
                     source="monitor",
@@ -152,51 +163,113 @@ class Monitor:
             logger.error(f"Refresh failed: {e}")
             return False
 
-    def scroll_list(self, times: int = 1) -> bool:
-        """滚动列表
+    def scroll_list(
+        self,
+        capture: Capture,
+        ocr: OCRManager,
+    ) -> int:
+        """智能滚动列表（自动判断到底停止）
+
+        策略：
+        1. 截图对比：滚动后截图与上次对比，相同则到底
+        2. OCR 检测：检测"没有更多了"等到底提示文字
+        3. 最大次数保护：超过 max_scroll 强制停止
 
         Args:
-            times: 滚动次数
-        """
-        logger.info(f"Scrolling list {times} times...")
-        import time
+            capture: 截图器实例
+            ocr: OCR 管理器实例
 
-        for i in range(times):
-            script = '''
-            tell application "System Events"
-                scroll area 1 of window 1 of process "微信" ¬
-                    scroll line -10
-            end tell
-            '''
+        Returns:
+            实际滚动次数
+        """
+        logger.info(f"Smart scroll (max={self._max_scroll})...")
+        import random
+
+        last_screenshot_hash = ""
+        scroll_count = 0
+
+        for i in range(self._max_scroll):
+            # 截图（滚动前）
             try:
-                subprocess.run(
-                    ["osascript", "-e", script],
-                    capture_output=True, text=True, timeout=5,
-                )
-                self._event_bus.publish(Event(
-                    type=EventType.MONITOR_SCROLLED,
-                    data={"step": i + 1, "total": times},
-                    source="monitor",
-                ))
-                # 随机延迟
-                import random
-                delay = random.uniform(0.3, 1.0)
-                time.sleep(delay)
+                before_img = capture.capture_window(self.find_wechat_window())
+                before_hash = hashlib.md5(before_img).hexdigest()
             except Exception as e:
-                logger.error(f"Scroll failed at step {i + 1}: {e}")
-                return False
+                logger.warning(f"Screenshot before scroll failed: {e}")
+                before_hash = ""
+
+            # 执行滚动
+            if not self._single_scroll():
+                logger.warning(f"Scroll failed at step {i + 1}")
+                break
+
+            scroll_count += 1
+            time.sleep(random.uniform(0.5, 1.0))  # 等待滚动动画
+
+            # 截图（滚动后）
+            try:
+                after_img = capture.capture_window(self.find_wechat_window())
+                after_hash = hashlib.md5(after_img).hexdigest()
+            except Exception as e:
+                logger.warning(f"Screenshot after scroll failed: {e}")
+                continue
+
+            # 策略1：截图对比
+            if before_hash and after_hash == before_hash:
+                logger.info(f"Scroll stopped: screenshot unchanged at step {i + 1}")
+                break
+
+            # 策略2：OCR 检测到底提示
+            try:
+                text = ocr.recognize(after_img)
+                if self._detect_bottom(text):
+                    logger.info(f"Scroll stopped: bottom keyword detected at step {i + 1}")
+                    break
+            except Exception as e:
+                logger.warning(f"OCR bottom detection failed: {e}")
+
+            # 发布滚动事件
+            self._event_bus.publish(Event(
+                type=EventType.MONITOR_SCROLLED,
+                data={"step": i + 1, "max": self._max_scroll},
+                source="monitor",
+            ))
 
         self._event_bus.publish(Event(
             type=EventType.MONITOR_SCROLL_COMPLETE,
-            data={"times": times},
+            data={"times": scroll_count},
             source="monitor",
         ))
-        return True
+        logger.info(f"Scroll completed: {scroll_count} times")
+        return scroll_count
+
+    def _single_scroll(self) -> bool:
+        """执行一次滚动"""
+        script = '''
+        tell application "System Events"
+            scroll area 1 of window 1 of process "微信" ¬
+                scroll line -10
+        end tell
+        '''
+        try:
+            result = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True, text=True, timeout=5,
+            )
+            return result.returncode == 0
+        except Exception as e:
+            logger.error(f"Single scroll failed: {e}")
+            return False
+
+    def _detect_bottom(self, text: str) -> bool:
+        """检测 OCR 文本中是否包含到底提示"""
+        if not text:
+            return False
+        text_lower = text.lower()
+        return any(kw in text_lower for kw in BOTTOM_KEYWORDS)
 
     def scroll_to_top(self) -> bool:
         """返回顶部"""
         logger.info("Scrolling to top...")
-        # Cmd+Home 或多次向上滚动
         script = '''
         tell application "System Events"
             key code 115 using {command down}

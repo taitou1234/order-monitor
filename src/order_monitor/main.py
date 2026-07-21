@@ -76,6 +76,11 @@ class OrderMonitorApp:
         # Inspector 重试请求
         self.event_bus.subscribe(EventType.RETRY_REQUEST, self._on_retry_request)
 
+        # 监控错误处理
+        self.event_bus.subscribe(EventType.MONITOR_ERROR, self._on_monitor_error)
+        self.event_bus.subscribe(EventType.CAPTURE_ERROR, self._on_capture_error)
+        self.event_bus.subscribe(EventType.OCR_ERROR, self._on_ocr_error)
+
     def _on_parse_done(self, event: Event) -> None:
         """解析完成 → 保存到数据库"""
         if isinstance(event.data, dict) and "orders" in event.data:
@@ -110,6 +115,74 @@ class OrderMonitorApp:
             module = event.data.get("module", "unknown")
             action = event.data.get("action", "retry")
             self.logger.warning(f"Retry requested: {action} for {module}")
+
+    def _on_monitor_error(self, event: Event) -> None:
+        """监控错误处理"""
+        self.logger.error(f"Monitor error: {event.data}")
+
+    def _on_capture_error(self, event: Event) -> None:
+        """截图错误处理"""
+        self.logger.error(f"Capture error: {event.data}")
+
+    def _on_ocr_error(self, event: Event) -> None:
+        """OCR 错误处理"""
+        self.logger.error(f"OCR error: {event.data}")
+
+    def run_scan_cycle(self) -> None:
+        """执行一次完整扫描周期"""
+        try:
+            from order_monitor.core.state_manager import SystemState
+
+            # 1. 定位微信
+            self.state_manager.transition(SystemState.PREPARING, "scan start")
+            window = self.monitor.find_wechat_window()
+
+            # 2. 导航到订单大厅
+            self.state_manager.transition(SystemState.REFRESHING, "navigating")
+            self.monitor.refresh_page()
+
+            # 3. 智能滚动
+            self.state_manager.transition(SystemState.SCROLLING, "scrolling")
+            scroll_count = self.monitor.scroll_list(self.capture, self.ocr)
+
+            # 4. 截图
+            self.state_manager.transition(SystemState.CAPTURING, "capturing")
+            image = self.capture.capture_window(window)
+
+            # 5. OCR
+            self.state_manager.transition(SystemState.OCR, "ocr")
+            text = self.ocr.recognize(image)
+
+            # 6. 解析
+            self.state_manager.transition(SystemState.PARSING, "parsing")
+            orders = self.parser.parse(text)
+
+            # 7. 存储
+            self.state_manager.transition(SystemState.SAVING, "saving")
+            for order in orders:
+                is_new = self.database.save_order(order)
+                if is_new:
+                    self.event_bus.publish(Event(
+                        type=EventType.DB_SAVED,
+                        data={"hash": order.hash, "title": order.title},
+                        source="database",
+                    ))
+
+            # 8. 完成
+            self.state_manager.transition(SystemState.COMPLETED, "scan done")
+            self.state_manager.transition(SystemState.WAITING, "waiting next")
+            self.state_manager.transition(SystemState.IDLE, "ready")
+
+            self.logger.info(f"Scan cycle done: {len(orders)} orders, {scroll_count} scrolls")
+
+        except Exception as e:
+            self.logger.error(f"Scan cycle failed: {e}")
+            try:
+                from order_monitor.core.state_manager import SystemState
+                if self.state_manager.can_transition(SystemState.ERROR):
+                    self.state_manager.transition(SystemState.ERROR, str(e))
+            except Exception:
+                pass
 
     def start(self) -> None:
         """启动应用"""
