@@ -170,29 +170,24 @@ class Monitor:
     ) -> int:
         """智能滚动列表（自动判断到底停止）
 
-        策略：
-        1. 截图对比：滚动后截图与上次对比，相同则到底
-        2. OCR 检测：检测"没有更多了"等到底提示文字
-        3. 最大次数保护：超过 max_scroll 强制停止
-
-        Args:
-            capture: 截图器实例
-            ocr: OCR 管理器实例
-
-        Returns:
-            实际滚动次数
+        优化策略：
+        1. 先截图对比，页面没变直接跳过 OCR
+        2. 只在页面变化时才跑 OCR 检测到底
+        3. 只保留最近两张截图的 hash，不存图片
+        4. 滚动后立即释放前一张截图
         """
         logger.info(f"Smart scroll (max={self._max_scroll})...")
         import random
 
-        last_screenshot_hash = ""
         scroll_count = 0
+        last_hash = ""
 
         for i in range(self._max_scroll):
             # 截图（滚动前）
             try:
                 before_img = capture.capture_window(self.find_wechat_window())
                 before_hash = hashlib.md5(before_img).hexdigest()
+                del before_img  # 立即释放
             except Exception as e:
                 logger.warning(f"Screenshot before scroll failed: {e}")
                 before_hash = ""
@@ -203,7 +198,7 @@ class Monitor:
                 break
 
             scroll_count += 1
-            time.sleep(random.uniform(0.5, 1.0))  # 等待滚动动画
+            time.sleep(random.uniform(0.3, 0.8))
 
             # 截图（滚动后）
             try:
@@ -213,21 +208,23 @@ class Monitor:
                 logger.warning(f"Screenshot after scroll failed: {e}")
                 continue
 
-            # 策略1：截图对比
+            # 策略1：截图对比（不跑 OCR，省时间）
             if before_hash and after_hash == before_hash:
                 logger.info(f"Scroll stopped: screenshot unchanged at step {i + 1}")
+                del after_img
                 break
 
-            # 策略2：OCR 检测到底提示
+            # 策略2：OCR 检测到底提示（只在页面变化时跑）
             try:
                 text = ocr.recognize(after_img)
+                del after_img  # OCR 完立即释放图片
                 if self._detect_bottom(text):
                     logger.info(f"Scroll stopped: bottom keyword detected at step {i + 1}")
                     break
             except Exception as e:
                 logger.warning(f"OCR bottom detection failed: {e}")
+                del after_img
 
-            # 发布滚动事件
             self._event_bus.publish(Event(
                 type=EventType.MONITOR_SCROLLED,
                 data={"step": i + 1, "max": self._max_scroll},

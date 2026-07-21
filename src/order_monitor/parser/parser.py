@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 from order_monitor.core.event_bus import Event
 from order_monitor.core.events import EventType
 from order_monitor.models.order import Order, OrderStatus
+from order_monitor.ocr.cleaner import OCRCleaner
 from order_monitor.utils.logger import get_module_logger
 
 if TYPE_CHECKING:
@@ -37,20 +38,6 @@ class Parser:
         orders = parser.parse(ocr_text)
     """
 
-    # OCR 常见中文错字映射
-    OCR_ERROR_MAP: dict[str, str] = {
-        "曰": "日",
-        "己": "已",
-        "末": "未",
-        "太": "大",
-        "千": "干",
-        "天": "天",
-        "人": "人",
-        "元": "元",
-        "角": "角",
-        "分": "分",
-    }
-
     # 订单字段提取规则（按优先级排列）
     TITLE_PATTERNS = [
         re.compile(r"订单标题[：:]\s*(.+)"),
@@ -58,13 +45,15 @@ class Parser:
         re.compile(r"订单[：:]\s*(.+)"),
         re.compile(r"任务名称[：:]\s*(.+)"),
         re.compile(r"需求[：:]\s*(.+)"),
+        # 代练通格式：段位-段位(已有xxx分)
+        re.compile(r"([\u4e00-\u9fa5]+\d*[-→到][\u4e00-\u9fa5]+\d*[^\n]*)"),
     ]
 
     AMOUNT_PATTERNS = [
         re.compile(r"[金额价格报酬][：:]\s*([\d,.]+)\s*元"),
-        re.compile(r"([\d,.]+)\s*元"),
         re.compile(r"¥\s*([\d,.]+)"),
         re.compile(r"￥\s*([\d,.]+)"),
+        re.compile(r"([\d,.]+)\s*元"),
     ]
 
     STATUS_PATTERNS = [
@@ -72,16 +61,33 @@ class Parser:
         re.compile(r"(待接单|已接单|进行中|已完成|已取消)"),
     ]
 
-    TIME_PATTERNS = [
-        re.compile(
-            r"[时间日期][：:]\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}\s*\d{1,2}:\d{2})"
-        ),
-        re.compile(r"(\d{4}[-/]\d{1,2}[-/]\d{1,2}\s*\d{1,2}:\d{2}:\d{2})"),
+    # 代练通特有字段
+    DEPOSIT_PATTERNS = [
+        re.compile(r"总保证金[：:]\s*([\d,.]+)"),
+        re.compile(r"保证金[：:]\s*([\d,.]+)"),
+    ]
+
+    DEADLINE_PATTERNS = [
+        re.compile(r"时限[：:]\s*(\d+)\s*小时"),
+        re.compile(r"时限[：:]\s*(\d+)\s*天"),
+    ]
+
+    PLATFORM_PATTERNS = [
+        re.compile(r"(和平精英/[\u4e00-\u9fa5]+QQ/[\u4e00-\u9fa5]+服)"),
+        re.compile(r"(和平精英/[\u4e00-\u9fa5]+微信/[\u4e00-\u9fa5]+服)"),
+        re.compile(r"(王者荣耀/[\u4e00-\u9fa5]+QQ/[\u4e00-\u9fa5]+服)"),
+        re.compile(r"(王者荣耀/[\u4e00-\u9fa5]+微信/[\u4e00-\u9fa5]+服)"),
+    ]
+
+    PUBLISHER_PATTERNS = [
+        re.compile(r"发单人[：:]\s*(.+)"),
+        re.compile(r"([\u4e00-\u9fa5]{2,}发单)"),
     ]
 
     def __init__(self, event_bus: EventBus, config: ParserConfig) -> None:
         self._event_bus = event_bus
         self._config = config
+        self._cleaner = OCRCleaner()
 
     def parse(self, text: str) -> list[Order]:
         """解析 OCR 文本为订单列表
@@ -94,11 +100,11 @@ class Parser:
         """
         logger.info(f"Parsing text ({len(text)} chars)...")
 
-        # 修正 OCR 错误
-        corrected = self.fix_ocr_errors(text)
+        # 1. OCR 清洗
+        cleaned = self._cleaner.clean(text)
 
-        # 按空行或分隔符拆分为多个订单块
-        blocks = self._split_blocks(corrected)
+        # 2. 按空行或分隔符拆分为多个订单块
+        blocks = self._split_blocks(cleaned)
 
         orders: list[Order] = []
         for block in blocks:
@@ -115,17 +121,8 @@ class Parser:
         return orders
 
     def fix_ocr_errors(self, text: str) -> str:
-        """修正 OCR 常见错误
-
-        Args:
-            text: 原始文本
-
-        Returns:
-            修正后文本
-        """
-        for wrong, correct in self.OCR_ERROR_MAP.items():
-            text = text.replace(wrong, correct)
-        return text
+        """修正 OCR 常见错误（兼容旧接口）"""
+        return self._cleaner.clean(text)
 
     def extract_order(self, text: str, raw_text: str = "") -> Order | None:
         """从文本块提取单个订单
@@ -143,11 +140,17 @@ class Parser:
 
         amount_str = self._extract_field("amount", text)
         status_str = self._extract_field("status", text)
+        deposit_str = self._extract_field("deposit", text)
+        deadline_str = self._extract_field("deadline", text)
+        platform = self._extract_field("platform", text)
+        publisher = self._extract_field("publisher", text)
 
         amount = self._parse_amount(amount_str) if amount_str else None
         status = self._parse_status(status_str) if status_str else OrderStatus.NEW
+        deposit = self._parse_amount(deposit_str) if deposit_str else None
+        deadline_hours = self._parse_deadline(deadline_str) if deadline_str else None
 
-        order_hash = self.generate_hash(title, amount, status_str)
+        order_hash = self.generate_hash(title, amount, platform)
 
         return Order(
             hash=order_hash,
@@ -156,22 +159,21 @@ class Parser:
             amount=amount,
             status=status,
             raw_text=raw_text,
+            deposit=deposit,
+            deadline_hours=deadline_hours,
+            platform=platform,
+            publisher=publisher,
         )
 
     def generate_hash(
-        self, title: str, amount: float | None, status: str | None
+        self, title: str, amount: float | None, platform: str | None
     ) -> str:
         """生成订单 Hash
 
-        Args:
-            title: 订单标题
-            amount: 金额
-            status: 状态
-
-        Returns:
-            SHA256 Hash 字符串
+        使用 标题+金额+平台 作为去重键。
+        保证金和时限变化不影响去重（同一个订单可能调整保证金）。
         """
-        key = f"{title}|{amount}|{status}"
+        key = f"{title}|{amount}|{platform}"
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
     def fuzzy_match(self, order: Order, existing: list[Order]) -> str:
@@ -185,15 +187,11 @@ class Parser:
             "new" | "duplicate" | "similar"
         """
         for exist in existing:
-            # 精确匹配
             if order.hash == exist.hash:
                 return "duplicate"
-
-            # 模糊匹配：标题相似度
             similarity = self._title_similarity(order.title, exist.title)
             if similarity >= self._config.fuzzy_threshold:
                 return "similar"
-
         return "new"
 
     def _extract_field(self, field: str, text: str) -> str | None:
@@ -202,6 +200,10 @@ class Parser:
             "title": self.TITLE_PATTERNS,
             "amount": self.AMOUNT_PATTERNS,
             "status": self.STATUS_PATTERNS,
+            "deposit": self.DEPOSIT_PATTERNS,
+            "deadline": self.DEADLINE_PATTERNS,
+            "platform": self.PLATFORM_PATTERNS,
+            "publisher": self.PUBLISHER_PATTERNS,
         }
         patterns = patterns_map.get(field, [])
         for pattern in patterns:
@@ -212,9 +214,7 @@ class Parser:
 
     def _split_blocks(self, text: str) -> list[str]:
         """将文本拆分为多个订单块"""
-        # 按空行、分隔线、或明显分割符拆分
         blocks = re.split(r"\n\s*\n|[-=]{3,}|\n{2,}", text)
-        # 过滤空块和太短的块（<5字符通常不是有效订单）
         return [b.strip() for b in blocks if len(b.strip()) >= 5]
 
     def _parse_amount(self, amount_str: str) -> float | None:
@@ -236,8 +236,15 @@ class Parser:
         }
         return status_map.get(status_str, OrderStatus.NEW)
 
+    def _parse_deadline(self, deadline_str: str) -> int | None:
+        """解析时限为小时数"""
+        try:
+            return int(deadline_str)
+        except (ValueError, TypeError):
+            return None
+
     def _title_similarity(self, a: str, b: str) -> float:
-        """计算标题相似度（简单 Jaccard）"""
+        """计算标题相似度（Jaccard）"""
         if not a or not b:
             return 0.0
         set_a = set(a)

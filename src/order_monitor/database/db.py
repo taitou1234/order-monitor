@@ -60,7 +60,11 @@ class Database:
                     last_seen_at    TEXT DEFAULT (datetime('now','localtime')),
                     scan_count      INTEGER DEFAULT 1,
                     created_at      TEXT DEFAULT (datetime('now','localtime')),
-                    updated_at      TEXT DEFAULT (datetime('now','localtime'))
+                    updated_at      TEXT DEFAULT (datetime('now','localtime')),
+                    deposit         REAL,
+                    deadline_hours  INTEGER,
+                    platform        TEXT,
+                    publisher       TEXT
                 )
             """)
             conn.execute("""
@@ -118,20 +122,22 @@ class Database:
 
             if existing:
                 conn.execute(
-                    "UPDATE orders SET last_seen_at=?, scan_count=scan_count+1, updated_at=? WHERE hash=?",
-                    (now, now, order.hash),
+                    "UPDATE orders SET last_seen_at=?, scan_count=scan_count+1, updated_at=?, deposit=?, deadline_hours=?, platform=?, publisher=? WHERE hash=?",
+                    (now, now, order.deposit, order.deadline_hours, order.platform, order.publisher, order.hash),
                 )
                 return False
             else:
                 conn.execute(
                     """INSERT INTO orders
                     (hash, title, content, amount, status, raw_text,
-                     first_seen_at, last_seen_at, scan_count)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     first_seen_at, last_seen_at, scan_count,
+                     deposit, deadline_hours, platform, publisher)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         order.hash, order.title, order.content,
                         order.amount, order.status.value, order.raw_text,
                         now, now, order.scan_count,
+                        order.deposit, order.deadline_hours, order.platform, order.publisher,
                     ),
                 )
                 return True
@@ -242,20 +248,22 @@ class Database:
                 ).fetchone()
                 if existing:
                     conn.execute(
-                        "UPDATE orders SET last_seen_at=?, scan_count=scan_count+1, updated_at=? WHERE hash=?",
-                        (now, now, order.hash),
+                        "UPDATE orders SET last_seen_at=?, scan_count=scan_count+1, updated_at=?, deposit=?, deadline_hours=?, platform=?, publisher=? WHERE hash=?",
+                        (now, now, order.deposit, order.deadline_hours, order.platform, order.publisher, order.hash),
                     )
                     skip_count += 1
                 else:
                     conn.execute(
                         """INSERT INTO orders
                         (hash, title, content, amount, status, raw_text,
-                         first_seen_at, last_seen_at, scan_count)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                         first_seen_at, last_seen_at, scan_count,
+                         deposit, deadline_hours, platform, publisher)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (
                             order.hash, order.title, order.content,
                             order.amount, order.status.value, order.raw_text,
                             now, now, order.scan_count,
+                            order.deposit, order.deadline_hours, order.platform, order.publisher,
                         ),
                     )
                     new_count += 1

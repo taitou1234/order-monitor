@@ -129,7 +129,11 @@ class OrderMonitorApp:
         self.logger.error(f"OCR error: {event.data}")
 
     def run_scan_cycle(self) -> None:
-        """执行一次完整扫描周期"""
+        """执行一次完整扫描周期
+
+        优化：页面没变化时跳过 OCR，节省时间和内存
+        """
+        import hashlib
         try:
             from order_monitor.core.state_manager import SystemState
 
@@ -137,7 +141,7 @@ class OrderMonitorApp:
             self.state_manager.transition(SystemState.PREPARING, "scan start")
             window = self.monitor.find_wechat_window()
 
-            # 2. 导航到订单大厅
+            # 2. 刷新页面
             self.state_manager.transition(SystemState.REFRESHING, "navigating")
             self.monitor.refresh_page()
 
@@ -149,15 +153,27 @@ class OrderMonitorApp:
             self.state_manager.transition(SystemState.CAPTURING, "capturing")
             image = self.capture.capture_window(window)
 
-            # 5. OCR
+            # 5. 页面变化检测：对比上次截图 hash
+            current_hash = hashlib.md5(image).hexdigest()
+            if hasattr(self, '_last_scan_hash') and current_hash == self._last_scan_hash:
+                self.logger.info("Page unchanged, skipping OCR/Parse")
+                self.state_manager.transition(SystemState.COMPLETED, "page unchanged")
+                self.state_manager.transition(SystemState.WAITING, "waiting next")
+                self.state_manager.transition(SystemState.IDLE, "ready")
+                return
+            self._last_scan_hash = current_hash
+
+            # 6. OCR
             self.state_manager.transition(SystemState.OCR, "ocr")
             text = self.ocr.recognize(image)
+            del image  # OCR 完立即释放图片
 
-            # 6. 解析
+            # 7. 解析
             self.state_manager.transition(SystemState.PARSING, "parsing")
             orders = self.parser.parse(text)
+            del text  # 解析完释放文本
 
-            # 7. 存储
+            # 8. 存储
             self.state_manager.transition(SystemState.SAVING, "saving")
             for order in orders:
                 is_new = self.database.save_order(order)
@@ -168,7 +184,7 @@ class OrderMonitorApp:
                         source="database",
                     ))
 
-            # 8. 完成
+            # 9. 完成
             self.state_manager.transition(SystemState.COMPLETED, "scan done")
             self.state_manager.transition(SystemState.WAITING, "waiting next")
             self.state_manager.transition(SystemState.IDLE, "ready")
