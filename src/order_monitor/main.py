@@ -247,6 +247,7 @@ def run_qt_app(order_app: OrderMonitorApp) -> None:
 
     qt_app = QApplication(sys.argv)
     window = MainWindow()
+    window.set_database(order_app.database)
 
     # 桥接事件到 UI
     order_app.event_bus.subscribe_all(lambda e: _bridge_to_ui(window, e))

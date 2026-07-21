@@ -141,6 +141,7 @@ class OrderTable(QTableWidget):
     """订单列表表格"""
 
     COLUMNS = ["ID", "标题", "金额", "状态", "首次发现", "扫描次数"]
+    order_selected = Signal(dict)  # 双击订单时发射
 
     def __init__(self) -> None:
         super().__init__(0, len(self.COLUMNS))
@@ -148,6 +149,10 @@ class OrderTable(QTableWidget):
         self.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.setAlternatingRowColors(True)
         self.setSortingEnabled(True)
+        self._orders: list[dict] = []
+
+        # 双击打开详情
+        self.doubleClicked.connect(self._on_double_click)
 
         # 列宽
         header = self.horizontalHeader()
@@ -165,6 +170,7 @@ class OrderTable(QTableWidget):
 
     def update_orders(self, orders: list[dict]) -> None:
         """更新订单列表"""
+        self._orders = orders
         self.setRowCount(len(orders))
         for row, order in enumerate(orders):
             self.setItem(row, 0, QTableWidgetItem(str(order.get("id", ""))))
@@ -182,6 +188,12 @@ class OrderTable(QTableWidget):
             self.setItem(row, 4, QTableWidgetItem(created))
 
             self.setItem(row, 5, QTableWidgetItem(str(order.get("scan_count", 0))))
+
+    def _on_double_click(self, index) -> None:
+        """双击行 → 打开详情"""
+        row = index.row()
+        if 0 <= row < len(self._orders):
+            self.order_selected.emit(self._orders[row])
 
 
 class LogPanel(QTextEdit):
@@ -226,6 +238,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Order Monitor")
         self.setMinimumSize(900, 600)
+        self._db = None  # 外部注入 database 引用
 
         # 中心部件
         central = QWidget()
@@ -248,6 +261,7 @@ class MainWindow(QMainWindow):
         splitter = QSplitter(Qt.Orientation.Vertical)
 
         self.order_table = OrderTable()
+        self.order_table.order_selected.connect(self._show_order_detail)
         splitter.addWidget(self.order_table)
 
         self.log_panel = LogPanel()
@@ -258,6 +272,21 @@ class MainWindow(QMainWindow):
 
         # 状态栏
         self.statusBar().showMessage("就绪")
+
+    def set_database(self, db) -> None:
+        """注入数据库引用（用于详情对话框更新状态）"""
+        self._db = db
+
+    def _show_order_detail(self, order: dict) -> None:
+        """显示订单详情对话框"""
+        from order_monitor.ui.order_detail import OrderDetailDialog
+        dialog = OrderDetailDialog(order, self)
+        if dialog.exec() == OrderDetailDialog.DialogCode.Accepted:
+            # 用户修改了状态，更新数据库
+            new_status = dialog.get_updated_status()
+            if new_status and self._db:
+                self._db.update_order(order["hash"], status=new_status)
+                self._refresh_orders()
 
     def update_state(self, state: str) -> None:
         self.status_panel.update_state(state)
@@ -270,3 +299,11 @@ class MainWindow(QMainWindow):
 
     def append_log(self, level: str, message: str) -> None:
         self.log_panel.append_log(level, message)
+
+    def _refresh_orders(self) -> None:
+        """刷新订单列表（从数据库重新加载）"""
+        if self._db:
+            orders = self._db.query(limit=1000)
+            self.update_orders(orders)
+            stats = self._db.get_stats()
+            self.update_stats(stats["total"], stats["today"], stats["new"])
