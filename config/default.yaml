@@ -1,0 +1,36 @@
+# Order Monitor 默认配置
+
+monitor:
+  target_app: "微信"
+  scan_interval: 30          # 扫描间隔（秒）
+  scroll_times: 5            # 滚动次数
+  random_delay: true         # 随机延迟
+  random_delay_range: [0.5, 3.0]
+
+capture:
+  long_screenshot: true      # 长截图模式
+  scroll_overlap: 100        # 滚动重叠像素
+
+ocr:
+  engine: "apple_vision"     # apple_vision 或 paddleocr
+
+parser:
+  fuzzy_threshold: 0.85      # 模糊匹配阈值
+
+database:
+  path: "data/orders.db"
+  wal_mode: true
+
+inspector:
+  max_retries: 3
+  retry_backoff: 2.0
+  health_check_interval: 60
+
+scheduler:
+  dynamic_frequency: true
+  min_interval: 10
+  max_interval: 120
+
+ui:
+  theme: "system"            # system / light / dark
+  log_lines: 1000
